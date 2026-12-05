@@ -1,0 +1,29 @@
+name: Publish verified Edge release
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-release.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: DualSense-Edge-Android12-v3.0.1-release
+          run-id: 47562344242
+          github-token: ${{ github.token }}
+          path: dist
+      - name: Verify the exact previously tested APK and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euxo pipefail
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+          echo 'b3c9e0dc47d03c80e1b99732a96808fb17e9f642bb273c8b6df9b13b04927271  DualSense-Edge-Android12-v3.0.1-release.apk' | sha256sum -c -
+          gh release create v3.0.1-release-test DualSense-Edge-Android12-v3.0.1-release.apk SHA256SUMS.txt SIGNATURE.txt --target d8896a8115d6d473b6298cd1b103ae464e040d31 --title 'DualSense Edge Android 12 — v3.0.1 Release test' --prerelease --notes 'Experimental Bluetooth test APK, signed with a non-permanent release certificate. Android 12 / Shizuku. Actual device compatibility and Play Protect acceptance remain unverified. Derived from the original MIT-licensed Virtual Xbox Controller Android project.'
