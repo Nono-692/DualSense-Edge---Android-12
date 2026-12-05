@@ -1,10 +1,10 @@
 name: Build Edge Release APK
 on:
   push:
-    branches: [main]
+    branches: [fix/v3.0.2-latency-stability]
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -50,20 +50,30 @@ jobs:
         run: |
           set -euxo pipefail
           mkdir -p dist
-          cp upstream/app/build/outputs/apk/release/app-release.apk dist/DualSense-Edge-Android12-v3.0.1-release.apk
-          APK=dist/DualSense-Edge-Android12-v3.0.1-release.apk
+          cp upstream/app/build/outputs/apk/release/app-release.apk dist/DualSense-Edge-Android12-v3.0.2-release.apk
+          APK=dist/DualSense-Edge-Android12-v3.0.2-release.apk
           APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)"
           AAPT="$(dirname "$APKSIGNER")/aapt"
           "$APKSIGNER" verify --verbose --print-certs "$APK" | tee dist/SIGNATURE.txt
           "$AAPT" dump badging "$APK" > dist/MANIFEST.txt
-          grep -F "package: name='com.niafactory.dualsenseedge'" dist/MANIFEST.txt
+          grep -F "package: name='com.niafactory.dualsenseedge.v302'" dist/MANIFEST.txt
           grep -F "sdkVersion:'26'" dist/MANIFEST.txt
           grep -F 'arm64-v8a' dist/MANIFEST.txt
           if grep -F 'application-debuggable' dist/MANIFEST.txt; then exit 1; fi
           (cd dist && sha256sum *.apk > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: DualSense-Edge-Android12-v3.0.1-release
+          name: DualSense-Edge-Android12-v3.0.2-release
           path: dist/
           if-no-files-found: error
           retention-days: 7
+      - name: Publish isolated candidate after tests and signature verification
+        if: github.ref == 'refs/heads/fix/v3.0.2-latency-stability'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euxo pipefail
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+          gh release create v3.0.2-latency-test DualSense-Edge-Android12-v3.0.2-release.apk SHA256SUMS.txt SIGNATURE.txt --target "$GITHUB_SHA" --title 'DualSense Edge Android 12 — v3.0.2 latency and stability test' --prerelease --notes 'Parallel-install test candidate. Mapping unchanged. Immediate evdev button transitions, reduced idle IPC, helper reconnect watchdog, internal callback timing. Hardware and Remote Play latency validation pending. Stop v3.0.1 before testing.'

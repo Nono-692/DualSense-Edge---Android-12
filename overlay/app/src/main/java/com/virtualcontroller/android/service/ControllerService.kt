@@ -75,10 +75,15 @@ class ControllerService : Service() {
     private lateinit var btManager: BluetoothHidManager
     private val legacyInjector = ShizukuInputInjector()
     private lateinit var uinput: UInputGamepad
-    private var mode: InjectionMode = InjectionMode.NONE
+    @Volatile private var mode: InjectionMode = InjectionMode.NONE
     private var reader: HidReportReader? = null
     private var heartbeatJob: Job? = null
     private var initialized = false
+    @Volatile private var destroying = false
+    @Volatile private var evdevInput = false
+    private var recoveryJob: Job? = null
+    private var evdevFilter = "ANY"
+    private var readerGeneration = -1L
 
     // The service, not MainActivity, has to notice the unplug: with auto-launch the
     // activity is long gone by then.
@@ -395,7 +400,6 @@ class ControllerService : Service() {
     private val inputEventListener = object : com.virtualcontroller.android.ipc.IInputEventListener.Stub() {
         override fun onInputFrame(report: ByteArray?) {
             if (report == null || report.isEmpty()) return
-            _rawReportFlow.value = report.copyOf()
             val state = SteamReportParser.parse(report) ?: SteamReportParser.parseRaw(report)
             onHidFrame(state, report)
         }
@@ -410,7 +414,7 @@ class ControllerService : Service() {
 
         if (address == null || address == "ANY") {
             Log.i(TAG, "Starting Evdev reader for Any Bluetooth Controller")
-            uinput.startEvdevReader(inputEventListener, "ANY")
+            startEdgeReader("ANY")
             return true
         }
 
@@ -444,10 +448,53 @@ class ControllerService : Service() {
             }
         } else {
             Log.i(TAG, "Starting Evdev reader for Bluetooth Controller (address=$address)")
-            uinput.startEvdevReader(inputEventListener, address)
+            startEdgeReader(address)
         }
 
         return true
+    }
+
+    // The Edge is read through evdev, not the Steam GATT transport.
+    private fun startEdgeReader(filter: String) {
+        evdevInput = true
+        evdevFilter = filter
+        if (uinput.startEvdevReader(inputEventListener, filter)) {
+            readerGeneration = uinput.connectionGeneration
+        }
+        if (recoveryJob?.isActive == true || mode != InjectionMode.UINPUT) return
+        recoveryJob = scope.launch(Dispatchers.Main.immediate) {
+            var nextAttempt = 0L
+            while (isActive && !destroying) {
+                delay(750)
+                if (destroying) break
+                if (uinput.isReady) {
+                    if (readerGeneration != uinput.connectionGeneration || mode != InjectionMode.UINPUT) {
+                        if (uinput.startEvdevReader(inputEventListener, evdevFilter)) {
+                            readerGeneration = uinput.connectionGeneration
+                            setMode(InjectionMode.UINPUT)
+                            Log.i(TAG, "Edge input recovered")
+                        }
+                    }
+                    continue
+                }
+                if (mode == InjectionMode.UINPUT) {
+                    Log.w(TAG, "Edge helper disconnected; attempting recovery")
+                    setMode(InjectionMode.NONE)
+                    _stateFlow.value = null
+                }
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now < nextAttempt) continue
+                nextAttempt = now + 5000
+                try {
+                    uinput.unbind()
+                    if (!destroying && rikka.shizuku.Shizuku.pingBinder()) {
+                        uinput.bind()
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Edge helper recovery failed: ${t.message}")
+                }
+            }
+        }
     }
 
     private fun onHidFrame(state: SteamControllerState, raw: ByteArray) {
@@ -463,9 +510,10 @@ class ControllerService : Service() {
 
         if (!SteamReportParser.isStateReportId(reportId)) return
 
+        // Give game input priority over UI observers.
+        handleState(state)
         _stateFlow.value = state
         _rawReportFlow.value = raw
-        handleState(state)
     }
 
     // Try uinput first (real InputDevice, works in games). Fall back to inject if uinput is denied.
@@ -555,7 +603,14 @@ class ControllerService : Service() {
     }
 
     private fun handleState(state: SteamControllerState) {
-        if (mode == InjectionMode.NONE) return
+        if (mode == InjectionMode.NONE || destroying) return
+
+        // Kernel evdev already supplies digital button transitions. Do not apply the
+        // Steam Controller three-frame debounce to the Edge (including the first frame).
+        if (evdevInput && mode == InjectionMode.UINPUT) {
+            uinput.pushFrame(state)
+            return
+        }
 
         // First frame = baseline
         if (confirmedState == null) {
@@ -614,6 +669,9 @@ class ControllerService : Service() {
     }
 
     override fun onDestroy() {
+        destroying = true
+        recoveryJob?.cancel()
+        Log.i(TAG, "Controller service destroyed")
         unregisterReceiver(usbDetachReceiver)
         try { uinput.stopEvdevReader() } catch (_: Throwable) {}
         try { uinput.unbind() } catch (_: Throwable) {}

@@ -646,6 +646,8 @@ static void evdev_reader_thread_func() {
     uint16_t cur_lt = 0, cur_rt = 0;
     uint8_t seq = 0;
 
+    uint64_t callback_total_us = 0, callback_max_us = 0;
+    unsigned callback_count = 0;
     auto send_report = [&]() {
         uint8_t report[40] = {0};
         report[0] = 0x45; // REPORT_STATE
@@ -673,8 +675,27 @@ static void evdev_reader_thread_func() {
         jbyteArray jarr = env->NewByteArray(40);
         if (jarr) {
             env->SetByteArrayRegion(jarr, 0, 40, (const jbyte*)report);
+            struct timespec begin{}, end{};
+            clock_gettime(CLOCK_MONOTONIC, &begin);
             env->CallVoidMethod(g_listener_ref, onFrameMethod, jarr);
+            clock_gettime(CLOCK_MONOTONIC, &end);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                LOGE("Edge callback failed; app/helper connection may be lost");
+            }
             env->DeleteLocalRef(jarr);
+            const int64_t elapsed = (int64_t)(end.tv_sec - begin.tv_sec) * 1000000 +
+                                    (end.tv_nsec - begin.tv_nsec) / 1000;
+            const uint64_t us = elapsed > 0 ? (uint64_t)elapsed : 0;
+            callback_total_us += us;
+            callback_max_us = std::max(callback_max_us, us);
+            if (++callback_count == 256) {
+                LOGI("Edge callback IPC+processing avg=%llu us max=%llu us (256 reports)",
+                     (unsigned long long)(callback_total_us / callback_count),
+                     (unsigned long long)callback_max_us);
+                callback_total_us = callback_max_us = 0;
+                callback_count = 0;
+            }
         }
     };
 
@@ -795,7 +816,6 @@ static void evdev_reader_thread_func() {
 
     rescan_devices();
 
-    uint64_t last_rescan_ms = 0;
     uint64_t last_stream_ms = 0;
 
     while (g_evdev_running.load()) {
@@ -803,9 +823,9 @@ static void evdev_reader_thread_func() {
         clock_gettime(CLOCK_MONOTONIC, &ts);
         uint64_t now_ms = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 
-        if (open_fds.empty() || (now_ms - last_rescan_ms) > 2000) {
+        // Scan only when no live Edge fd remains. Reconnect promptly after unplug.
+        if (open_fds.empty() || std::none_of(open_fds.begin(), open_fds.end(), [](const EvdevFd& d) { return d.fd >= 0; })) {
             rescan_devices();
-            last_rescan_ms = now_ms;
         }
 
         if (open_fds.empty()) {
@@ -855,7 +875,12 @@ static void evdev_reader_thread_func() {
                 for (size_t k = 0; k < count; k++) {
                     const auto& ev = evs[k];
 
-                    if (ev.type == EV_KEY) {
+                    // Preserve individual kernel report boundaries, including quick taps.
+                    if (ev.type == EV_SYN && ev.code == SYN_REPORT && state_changed) {
+                        send_report();
+                        last_stream_ms = now_ms;
+                        state_changed = false;
+                    } else if (ev.type == EV_KEY) {
                         uint32_t mask = edge::button(dev.layout, ev.code);
                         if (ev.code >= 304 && ev.code <= 317) {
                             if (mask) { if (ev.value) cur_buttons |= mask; else cur_buttons &= ~mask; state_changed=true; }
@@ -991,8 +1016,9 @@ static void evdev_reader_thread_func() {
             } // for i
         } // if poll_res > 0
 
-        // Stream state every ~10ms (100Hz) when active or on state change
-        if (state_changed || (now_ms - last_stream_ms) >= 10) {
+        // Changes are sent immediately; a sparse idle heartbeat keeps diagnostics
+        // and live calibration refreshed without unnecessary Binder round trips.
+        if (state_changed || (now_ms - last_stream_ms) >= 100) {
             send_report();
             last_stream_ms = now_ms;
         }
