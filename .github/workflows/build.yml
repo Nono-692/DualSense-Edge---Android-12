@@ -1,0 +1,48 @@
+name: Build Edge APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: misakidebugged/Virtual-Xbox-Controller-Android
+          ref: a921429ce59bd7609523fc095e4acc878dcc6fd4
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Test mapping and apply reviewed overlay
+        run: |
+          set -eux
+          test "$(git -C upstream rev-parse HEAD)" = "a921429ce59bd7609523fc095e4acc878dcc6fd4"
+          c++ -std=c++17 -Wall -Wextra -Werror -Ioverlay/app/src/main/cpp tests/edge_mapping_test.cpp -o /tmp/edge-test
+          /tmp/edge-test
+          cp -a overlay/. upstream/
+          chmod +x upstream/gradlew
+      - name: Build signed debug candidate
+        working-directory: upstream
+        run: ./gradlew --no-daemon assembleDebug
+      - name: Verify APK signature and package
+        run: |
+          set -eux
+          mkdir -p dist
+          cp upstream/app/build/outputs/apk/debug/app-debug.apk dist/DualSense-Edge-Android12-v3.0.1-test.apk
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)"
+          "$APKSIGNER" verify --verbose --print-certs dist/*.apk
+          sha256sum dist/*.apk > dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DualSense-Edge-Android12-v3.0.1-test
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
